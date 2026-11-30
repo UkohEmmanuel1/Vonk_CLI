@@ -1,0 +1,25 @@
+{
+  "name": "vonk",
+  "version": "0.4.0",
+  "description": "Vonk multi-provider AI coding terminal",
+  "type": "module",
+  "bin": {
+    "vonk": "./bin/nexus-ai.js"
+  },
+  "engines": {
+    "node": ">=20.3"
+  },
+  "scripts": {
+    "test": "node --test"
+  },
+  "files": [
+    "bin/",
+    "lib/"
+  ],
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/UkohEmmanuel1/Vonk.git",
+    "directory": "packages/npm-cli"
+  }
+}
