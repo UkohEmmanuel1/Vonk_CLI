@@ -1,143 +1,92 @@
-use anyhow::{anyhow, Context, Result};
+mod config;
+mod providers;
+mod sessions;
+mod workspace;
+
+use anyhow::{Context, Result};
 use clap::{Parser, Subcommand};
 use colored::Colorize;
-use serde::{Deserialize, Serialize};
-use std::{env, io::{self, Write}, path::PathBuf};
+use providers::{openai_compatible::OpenAiCompatible, ModelProvider};
+use sessions::{Message, SessionStore};
+use std::{io::{self, Write}, path::PathBuf};
 
 #[derive(Parser)]
-#[command(name = "vonk", version, about = "An open, Rust-powered agentic coding environment")]
-struct Cli {
-    #[command(subcommand)]
-    command: Option<Commands>,
-}
-
+#[command(name="vonk", version, about="A local-first Rust coding agent for your terminal")]
+struct Cli { #[command(subcommand)] command: Option<Commands> }
 #[derive(Subcommand)]
 enum Commands {
-    /// Start an interactive AI session in the current project
+    /// Start an interactive session in the current project
     Chat,
-    /// Send a single prompt to the configured model
+    /// Send one prompt to the configured model
     Run { prompt: String },
-    /// Check the local Vonk CLI environment
+    /// Inspect the local environment and provider configuration
     Doctor,
-    /// Print the detected workspace
-    Workspace,
+    /// Show the detected project root and indexed files
+    Workspace { #[arg(default_value=".")] path: PathBuf },
+    /// Search text in project files
+    Search { query: String, #[arg(short,long,default_value=".")] path: PathBuf },
+    /// Build a bounded project context preview
+    Context { #[arg(default_value=".")] path: PathBuf },
+    /// List saved local sessions
+    Sessions,
+    /// Resume a saved session by ID
+    Resume { id: String },
 }
-
-#[derive(Serialize)]
-struct ChatRequest<'a> {
-    model: &'a str,
-    messages: Vec<Message<'a>>,
-}
-
-#[derive(Serialize, Deserialize, Clone)]
-struct Message<'a> {
-    role: &'a str,
-    content: &'a str,
-}
-
-#[derive(Deserialize)]
-struct ChatResponse {
-    choices: Vec<Choice>,
-}
-
-#[derive(Deserialize)]
-struct Choice {
-    message: ResponseMessage,
-}
-
-#[derive(Deserialize)]
-struct ResponseMessage {
-    content: String,
-}
-
-fn workspace() -> Result<PathBuf> {
-    let path = env::current_dir().context("cannot determine current directory")?;
-    Ok(path)
-}
-
-fn config() -> Result<(String, String, String)> {
-    let key = env::var("VONK_API_KEY").map_err(|_| anyhow!("VONK_API_KEY is not set"))?;
-    let base = env::var("VONK_BASE_URL")
-        .unwrap_or_else(|_| "https://api.openai.com/v1".to_string());
-    let model = env::var("VONK_MODEL").unwrap_or_else(|_| "gpt-4o-mini".to_string());
-    Ok((key, base.trim_end_matches('/').to_string(), model))
-}
-
-async fn ask(prompt: &str) -> Result<String> {
-    let (key, base, model) = config()?;
-    let client = reqwest::Client::new();
-    let body = ChatRequest {
-        model: &model,
-        messages: vec![Message { role: "user", content: prompt }],
-    };
-    let response = client
-        .post(format!("{base}/chat/completions"))
-        .bearer_auth(key)
-        .json(&body)
-        .send()
-        .await
-        .context("failed to contact model provider")?;
-
-    let status = response.status();
-    if !status.is_success() {
-        let detail = response.text().await.unwrap_or_default();
-        return Err(anyhow!("provider returned {status}: {detail}"));
-    }
-
-    let data: ChatResponse = response.json().await.context("invalid chat completion response")?;
-    data.choices.into_iter().next()
-        .map(|choice| choice.message.content)
-        .ok_or_else(|| anyhow!("provider returned no response choices"))
-}
-
-fn print_workspace() -> Result<()> {
-    let path = workspace()?;
-    println!("{} {}", "Workspace:".bold(), path.display());
-    println!("{} {}", "Git repository:".bold(), if path.join(".git").exists() { "yes" } else { "not detected here" });
-    Ok(())
-}
-
-fn doctor() -> Result<()> {
-    println!("{} {}", "Vonk CLI".bold().green(), env!("CARGO_PKG_VERSION"));
-    println!("{} {}", "Rust executable:".bold(), "running");
-    match config() {
-        Ok((_, base, model)) => {
-            println!("{} configured", "Provider:".bold());
-            println!("{} {base}", "Base URL:".bold());
-            println!("{} {model}", "Model:".bold());
-        }
-        Err(_) => println!("{} not configured (set VONK_API_KEY)", "Provider:".bold().yellow()),
-    }
-    print_workspace()
-}
-
-async fn chat() -> Result<()> {
-    println!("{} {}", "Vonk".bold().green(), "— terminal coding assistant".dimmed());
-    println!("Type /exit to quit. Provider: set VONK_API_KEY, VONK_BASE_URL and VONK_MODEL.");
-    loop {
-        print!("{} ", "you>".cyan().bold());
-        io::stdout().flush()?;
-        let mut input = String::new();
-        if io::stdin().read_line(&mut input)? == 0 { break; }
-        let prompt = input.trim();
-        if prompt.is_empty() { continue; }
-        if prompt == "/exit" || prompt == "/quit" { break; }
-        match ask(prompt).await {
-            Ok(answer) => println!("{}\n{}", "vonk>".green().bold(), answer),
-            Err(error) => eprintln!("{} {error:#}", "error:".red().bold()),
-        }
-    }
-    Ok(())
-}
-
 #[tokio::main]
 async fn main() -> Result<()> {
-    let cli = Cli::parse();
-    match cli.command {
-        Some(Commands::Chat) | None => chat().await?,
-        Some(Commands::Run { prompt }) => println!("{}", ask(&prompt).await?),
-        Some(Commands::Doctor) => doctor()?,
-        Some(Commands::Workspace) => print_workspace()?,
+    let cli=Cli::parse();
+    match cli.command.unwrap_or(Commands::Chat) {
+        Commands::Chat => chat().await,
+        Commands::Run{prompt} => run_once(&prompt).await,
+        Commands::Doctor => doctor(),
+        Commands::Workspace{path} => show_workspace(&path),
+        Commands::Search{query,path} => { for line in workspace::search(&query,&path,100)? { println!("{line}"); } Ok(()) },
+        Commands::Context{path} => { print!("{}",workspace::build_context(&path,20_000)?); Ok(()) },
+        Commands::Sessions => { let store=SessionStore::default_store()?; for id in store.list()? { println!("{id}"); } Ok(()) },
+        Commands::Resume{id} => resume(&id).await,
     }
-    Ok(())
+}
+fn provider() -> Result<OpenAiCompatible> { OpenAiCompatible::new(config::Settings::load()?) }
+async fn ask(history:&[Message], prompt:&str) -> Result<String> { provider()?.complete(history,prompt).await }
+async fn run_once(prompt:&str) -> Result<()> {
+    let mut session=SessionStore::default_store()?.create()?;
+    let answer=ask(&[],prompt).await?; println!("{}\n{answer}","Vonk".bold().cyan());
+    session.messages.push(Message::user(prompt)); session.messages.push(Message::assistant(answer));
+    SessionStore::default_store()?.save(&session)?; Ok(())
+}
+async fn chat() -> Result<()> {
+    let store=SessionStore::default_store()?; let mut session=store.create()?;
+    println!("{} {}", "Vonk".bold().cyan(), "— type /exit to leave".dimmed());
+    loop {
+        print!("{} ",">".green()); io::stdout().flush()?;
+        let mut input=String::new(); if io::stdin().read_line(&mut input)?==0 { break; }
+        let prompt=input.trim(); if prompt.is_empty(){continue;} if prompt=="/exit" || prompt=="/quit"{break;}
+        match ask(&session.messages,prompt).await {
+            Ok(answer)=>{ println!("\n{answer}\n"); session.messages.push(Message::user(prompt)); session.messages.push(Message::assistant(answer)); store.save(&session)?; }
+            Err(e)=>eprintln!("{} {e:#}","Error:".red()),
+        }
+    }
+    println!("Session saved: {}",session.id); Ok(())
+}
+async fn resume(id:&str)->Result<()> {
+    let store=SessionStore::default_store()?; let mut session=store.load(id)?;
+    println!("Resuming session {} ({} messages)",session.id,session.messages.len());
+    loop {
+        print!("{} ",">".green()); io::stdout().flush()?;
+        let mut input=String::new(); if io::stdin().read_line(&mut input)?==0 {break;}
+        let prompt=input.trim(); if prompt=="/exit" || prompt=="/quit"{break;} if prompt.is_empty(){continue;}
+        match ask(&session.messages,prompt).await { Ok(a)=>{println!("\n{a}\n");session.messages.push(Message::user(prompt));session.messages.push(Message::assistant(a));store.save(&session)?;},Err(e)=>eprintln!("{} {e:#}","Error:".red()) }
+    } Ok(())
+}
+fn doctor()->Result<()> {
+    println!("{} {}", "Vonk".bold().cyan(),env!("CARGO_PKG_VERSION"));
+    match config::Settings::load() { Ok(s)=>println!("Provider: configured ({})\nModel: {}\nTimeout: {}s",s.base_url,s.model,s.timeout_secs),Err(e)=>println!("Provider: {}",e.to_string().yellow()) }
+    let ws=workspace::discover(&std::env::current_dir()?)?;
+    println!("Workspace: {}\nIndexed files: {}",ws.root.display(),ws.files.len()); Ok(())
+}
+fn show_workspace(path:&PathBuf)->Result<()> {
+    let ws=workspace::discover(path).with_context(||format!("inspect {}",path.display()))?;
+    println!("Root: {}\nFiles indexed: {}",ws.root.display(),ws.files.len());
+    for p in ws.files.iter().take(100) { println!("- {}",p.strip_prefix(&ws.root).unwrap_or(p).display()); }
+    if ws.files.len()>100 { println!("… and {} more",ws.files.len()-100); } Ok(())
 }
