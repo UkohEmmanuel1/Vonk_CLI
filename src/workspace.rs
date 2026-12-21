@@ -14,7 +14,7 @@ pub fn discover(start: &Path) -> Result<Workspace> {
     if !start.is_dir() { anyhow::bail!("workspace path is not a directory"); }
     let root=start.ancestors().find(|p| p.join(".git").exists() || ["Cargo.toml","package.json","pyproject.toml","go.mod","pom.xml","requirements.txt","composer.json"].iter().any(|f|p.join(f).is_file())).unwrap_or(&start).to_path_buf();
     let mut files=Vec::new();
-    for entry in WalkBuilder::new(&root).hidden(true).git_ignore(true).git_exclude(true).build() {
+    for entry in WalkBuilder::new(&root).hidden(true).git_ignore(true).git_exclude(true).filter_entry(|entry| {\n        let p = entry.path();\n        let name = p.file_name().and_then(|s| s.to_str()).unwrap_or("");\n        !p.is_dir() || !SKIP_DIRS.contains(&name)\n    }).build() {
         let entry=match entry { Ok(e)=>e, Err(_)=>continue };
         let p=entry.path();
         if p.is_dir() && p.file_name().and_then(|s|s.to_str()).map(|n|SKIP_DIRS.contains(&n)).unwrap_or(false) { continue; }
