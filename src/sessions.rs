@@ -19,11 +19,20 @@ impl Message {
     pub fn system(content: impl Into<String>) -> Self {
         Self { role: "system".into(), content: content.into() }
     }
+
     pub fn user(content: impl Into<String>) -> Self {
         Self { role: "user".into(), content: content.into() }
     }
+
     pub fn assistant(content: impl Into<String>) -> Self {
         Self { role: "assistant".into(), content: content.into() }
+    }
+
+    fn validate(&self) -> Result<()> {
+        if !matches!(self.role.as_str(), "system" | "user" | "assistant") {
+            anyhow::bail!("session contains an unsupported message role");
+        }
+        Ok(())
     }
 }
 
@@ -34,10 +43,14 @@ pub struct Session {
     pub messages: Vec<Message>,
 }
 
-pub struct SessionStore { root: PathBuf }
+pub struct SessionStore {
+    root: PathBuf,
+}
 
 impl SessionStore {
-    pub fn new(root: PathBuf) -> Self { Self { root } }
+    pub fn new(root: PathBuf) -> Self {
+        Self { root }
+    }
 
     pub fn default_store() -> Result<Self> {
         Ok(Self::new(crate::config::Settings::data_dir()?.join("sessions")))
@@ -56,6 +69,10 @@ impl SessionStore {
 
     pub fn save(&self, session: &Session) -> Result<PathBuf> {
         validate_id(&session.id)?;
+        for message in &session.messages {
+            message.validate()?;
+        }
+
         fs::create_dir_all(&self.root).context("create session directory")?;
         let target = self.root.join(format!("{}.json", session.id));
         let temp = self.root.join(format!(".{}-{}.tmp", session.id, std::process::id()));
@@ -78,12 +95,19 @@ impl SessionStore {
         let path = self.root.join(format!("{id}.json"));
         let data = fs::read(&path).with_context(|| format!("read session {}", path.display()))?;
         let session: Session = serde_json::from_slice(&data).context("parse session file")?;
-        if session.id != id { anyhow::bail!("session file ID does not match requested ID"); }
+        if session.id != id {
+            anyhow::bail!("session file ID does not match requested ID");
+        }
+        for message in &session.messages {
+            message.validate().context("validate saved session message")?;
+        }
         Ok(session)
     }
 
     pub fn list(&self) -> Result<Vec<String>> {
-        if !self.root.exists() { return Ok(Vec::new()); }
+        if !self.root.exists() {
+            return Ok(Vec::new());
+        }
         let mut ids = fs::read_dir(&self.root)?
             .filter_map(|entry| entry.ok())
             .filter_map(|entry| {
@@ -100,7 +124,9 @@ impl SessionStore {
 }
 
 fn validate_id(id: &str) -> Result<()> {
-    if id.is_empty() || !id.chars().all(|value| value.is_ascii_alphanumeric() || value == '-' || value == '_') {
+    if id.is_empty()
+        || !id.chars().all(|value| value.is_ascii_alphanumeric() || value == '-' || value == '_')
+    {
         anyhow::bail!("invalid session id");
     }
     Ok(())
@@ -131,7 +157,11 @@ mod tests {
     }
 
     #[test]
-    fn system_message_has_system_role() {
-        assert_eq!(Message::system("context").role, "system");
+    fn rejects_unknown_roles_before_persisting() {
+        let directory = tempfile::tempdir().unwrap();
+        let store = SessionStore::new(directory.path().to_path_buf());
+        let mut session = store.create().unwrap();
+        session.messages.push(Message { role: "tool".into(), content: "untrusted".into() });
+        assert!(store.save(&session).is_err());
     }
 }
