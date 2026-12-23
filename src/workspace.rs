@@ -37,7 +37,7 @@ pub fn discover(start: &Path) -> Result<Workspace> {
     }).unwrap_or(&start).to_path_buf();
 
     let walker = WalkBuilder::new(&root)
-        .hidden(true)
+        .hidden(false)
         .git_ignore(true)
         .git_exclude(true)
         .filter_entry(|entry| {
