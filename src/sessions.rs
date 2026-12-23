@@ -29,7 +29,7 @@ impl Message {
     }
 
     fn validate(&self) -> Result<()> {
-        if !matches!(self.role.as_str(), "system" | "user" | "assistant") {
+        if !matches!(self.role.as_str(), "system" | "user" | "assistant" | "tool") {
             anyhow::bail!("session contains an unsupported message role");
         }
         Ok(())
@@ -161,7 +161,7 @@ mod tests {
         let directory = tempfile::tempdir().unwrap();
         let store = SessionStore::new(directory.path().to_path_buf());
         let mut session = store.create().unwrap();
-        session.messages.push(Message { role: "tool".into(), content: "untrusted".into() });
+        session.messages.push(Message { role: "developer".into(), content: "untrusted".into() });
         assert!(store.save(&session).is_err());
     }
 }
