@@ -1,7 +1,7 @@
 use anyhow::{Context, Result};
 use std::{env, path::PathBuf};
 
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 pub struct Settings {
     pub api_key: String,
     pub base_url: String,
