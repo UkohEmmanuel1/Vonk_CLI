@@ -1,54 +1,137 @@
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
-use std::{fs, path::{Path, PathBuf}, time::{SystemTime, UNIX_EPOCH}};
+use std::{
+    fs,
+    path::PathBuf,
+    sync::atomic::{AtomicU64, Ordering},
+    time::{SystemTime, UNIX_EPOCH},
+};
+
+static SESSION_SEQUENCE: AtomicU64 = AtomicU64::new(0);
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
-pub struct Message { pub role: String, pub content: String }
-impl Message {
-    pub fn user(content: impl Into<String>) -> Self { Self { role: "user".into(), content: content.into() } }
-    pub fn assistant(content: impl Into<String>) -> Self { Self { role: "assistant".into(), content: content.into() } }
+pub struct Message {
+    pub role: String,
+    pub content: String,
 }
+
+impl Message {
+    pub fn system(content: impl Into<String>) -> Self {
+        Self { role: "system".into(), content: content.into() }
+    }
+    pub fn user(content: impl Into<String>) -> Self {
+        Self { role: "user".into(), content: content.into() }
+    }
+    pub fn assistant(content: impl Into<String>) -> Self {
+        Self { role: "assistant".into(), content: content.into() }
+    }
+}
+
 #[derive(Debug, Serialize, Deserialize)]
-pub struct Session { pub id: String, pub created_at: u64, pub messages: Vec<Message> }
+pub struct Session {
+    pub id: String,
+    pub created_at: u64,
+    pub messages: Vec<Message>,
+}
+
 pub struct SessionStore { root: PathBuf }
+
 impl SessionStore {
     pub fn new(root: PathBuf) -> Self { Self { root } }
-    pub fn default_store() -> Result<Self> { Ok(Self::new(crate::config::Settings::data_dir()?.join("sessions"))) }
+
+    pub fn default_store() -> Result<Self> {
+        Ok(Self::new(crate::config::Settings::data_dir()?.join("sessions")))
+    }
+
     pub fn create(&self) -> Result<Session> {
         fs::create_dir_all(&self.root).context("create session directory")?;
         let now = SystemTime::now().duration_since(UNIX_EPOCH)?.as_millis();
-        Ok(Session { id: format!("{}-{}", now, std::process::id()), created_at: now as u64, messages: Vec::new() })
+        let sequence = SESSION_SEQUENCE.fetch_add(1, Ordering::Relaxed);
+        Ok(Session {
+            id: format!("{now}-{}-{sequence}", std::process::id()),
+            created_at: now.min(u64::MAX as u128) as u64,
+            messages: Vec::new(),
+        })
     }
+
     pub fn save(&self, session: &Session) -> Result<PathBuf> {
+        validate_id(&session.id)?;
         fs::create_dir_all(&self.root).context("create session directory")?;
         let target = self.root.join(format!("{}.json", session.id));
-        let temp = self.root.join(format!(".{}.tmp", session.id));
+        let temp = self.root.join(format!(".{}-{}.tmp", session.id, std::process::id()));
         let bytes = serde_json::to_vec_pretty(session)?;
         fs::write(&temp, bytes).context("write session temporary file")?;
-        if let Err(e) = fs::rename(&temp, &target) { let _ = fs::remove_file(&temp); return Err(e).context("commit session file"); }
+
+        // Windows rename does not replace an existing destination consistently.
+        if target.exists() {
+            fs::remove_file(&target).context("replace existing session file")?;
+        }
+        if let Err(error) = fs::rename(&temp, &target) {
+            let _ = fs::remove_file(&temp);
+            return Err(error).context("commit session file");
+        }
         Ok(target)
     }
+
     pub fn load(&self, id: &str) -> Result<Session> {
-        if id.is_empty() || !id.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_') { anyhow::bail!("invalid session id"); }
+        validate_id(id)?;
         let path = self.root.join(format!("{id}.json"));
         let data = fs::read(&path).with_context(|| format!("read session {}", path.display()))?;
-        Ok(serde_json::from_slice(&data).context("parse session file")?)
+        let session: Session = serde_json::from_slice(&data).context("parse session file")?;
+        if session.id != id { anyhow::bail!("session file ID does not match requested ID"); }
+        Ok(session)
     }
+
     pub fn list(&self) -> Result<Vec<String>> {
         if !self.root.exists() { return Ok(Vec::new()); }
-        let mut ids = fs::read_dir(&self.root)?.filter_map(|e| e.ok()).filter_map(|e| {
-            let p=e.path(); if p.extension().and_then(|s|s.to_str())=="json" { p.file_stem().and_then(|s|s.to_str()).map(str::to_owned) } else { None }
-        }).collect::<Vec<_>>();
-        ids.sort(); ids.reverse(); Ok(ids)
+        let mut ids = fs::read_dir(&self.root)?
+            .filter_map(|entry| entry.ok())
+            .filter_map(|entry| {
+                let path = entry.path();
+                (path.extension().and_then(|value| value.to_str()) == Some("json"))
+                    .then(|| path.file_stem().and_then(|value| value.to_str()).map(str::to_owned))
+                    .flatten()
+            })
+            .collect::<Vec<_>>();
+        ids.sort();
+        ids.reverse();
+        Ok(ids)
     }
 }
+
+fn validate_id(id: &str) -> Result<()> {
+    if id.is_empty() || !id.chars().all(|value| value.is_ascii_alphanumeric() || value == '-' || value == '_') {
+        anyhow::bail!("invalid session id");
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
- use super::*;
- #[test] fn session_round_trip_and_rejects_traversal() {
-  let dir=tempfile::tempdir().unwrap(); let store=SessionStore::new(dir.path().to_path_buf());
-  let mut s=store.create().unwrap(); s.messages.push(Message::user("hello")); store.save(&s).unwrap();
-  assert_eq!(store.load(&s.id).unwrap().messages[0].content,"hello");
-  assert!(store.load("../secrets").is_err());
- }
+    use super::*;
+
+    #[test]
+    fn session_round_trip_and_rejects_traversal() {
+        let directory = tempfile::tempdir().unwrap();
+        let store = SessionStore::new(directory.path().to_path_buf());
+        let mut session = store.create().unwrap();
+        session.messages.push(Message::user("hello"));
+        store.save(&session).unwrap();
+
+        assert_eq!(store.load(&session.id).unwrap().messages[0].content, "hello");
+        assert!(store.load("../secrets").is_err());
+        assert_eq!(store.list().unwrap(), vec![session.id]);
+    }
+
+    #[test]
+    fn session_ids_are_unique() {
+        let directory = tempfile::tempdir().unwrap();
+        let store = SessionStore::new(directory.path().to_path_buf());
+        assert_ne!(store.create().unwrap().id, store.create().unwrap().id);
+    }
+
+    #[test]
+    fn system_message_has_system_role() {
+        assert_eq!(Message::system("context").role, "system");
+    }
 }
