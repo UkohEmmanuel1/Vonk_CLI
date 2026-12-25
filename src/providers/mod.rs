@@ -6,5 +6,5 @@ use crate::sessions::Message;
 
 #[async_trait]
 pub trait ModelProvider: Send + Sync {
-    async fn complete(&self, history: &[Message], prompt: &str) -> Result<String>;
+    async fn complete(&self, history: &[Message]) -> Result<String>;
 }
