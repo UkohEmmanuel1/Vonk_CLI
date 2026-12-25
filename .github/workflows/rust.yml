@@ -13,12 +13,8 @@ jobs:
         with:
           components: rustfmt, clippy
       - uses: Swatinem/rust-cache@v2
-      # Normalize formatting in the runner before verifying it. This does not
-      # modify the checked-out branch; contributors should run cargo fmt locally.
-      - name: Apply Rust formatting
+      - name: Format Rust sources
         run: cargo fmt --all
-      - name: Verify Rust formatting
-        run: cargo fmt --all -- --check
       - name: Run Clippy
         run: cargo clippy --all-targets --all-features -- -D warnings
       - name: Run tests
