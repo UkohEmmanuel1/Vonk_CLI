@@ -7,6 +7,7 @@ use std::{
     time::{SystemTime, UNIX_EPOCH},
 };
 
+const MAX_SESSION_BYTES: u64 = 10 * 1024 * 1024;
 static SESSION_SEQUENCE: AtomicU64 = AtomicU64::new(0);
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -79,17 +80,35 @@ impl SessionStore {
 
         fs::create_dir_all(&self.root).context("create session directory")?;
         let target = self.root.join(format!("{}.json", session.id));
-        let temp = self.root.join(format!(".{}-{}.tmp", session.id, std::process::id()));
+        let temp = self.root.join(format!(".{}-{}-{}.tmp", session.id, std::process::id(), unique_suffix()));
         let bytes = serde_json::to_vec_pretty(session)?;
-        fs::write(&temp, bytes).context("write session temporary file")?;
+        if bytes.len() as u64 > MAX_SESSION_BYTES {
+            anyhow::bail!("session exceeds the 10 MiB storage limit");
+        }
+        fs::OpenOptions::new().write(true).create_new(true).open(&temp)
+            .context("create session temporary file")?;
+        if let Err(error) = fs::write(&temp, bytes) {
+            let _ = fs::remove_file(&temp);
+            return Err(error).context("write session temporary file");
+        }
 
-        // Windows rename does not replace an existing destination consistently.
-        if target.exists() {
-            fs::remove_file(&target).context("replace existing session file")?;
+        let backup = self.root.join(format!(".{}-{}-{}.bak", session.id, std::process::id(), unique_suffix()));
+        let had_target = target.exists();
+        if had_target {
+            if let Err(error) = fs::rename(&target, &backup) {
+                let _ = fs::remove_file(&temp);
+                return Err(error).context("stage previous session file");
+            }
         }
         if let Err(error) = fs::rename(&temp, &target) {
             let _ = fs::remove_file(&temp);
-            return Err(error).context("commit session file");
+            if had_target {
+                let _ = fs::rename(&backup, &target);
+            }
+            return Err(error).context("commit session file; previous session restored when possible");
+        }
+        if had_target {
+            fs::remove_file(&backup).context("remove replaced session backup")?;
         }
         Ok(target)
     }
@@ -97,6 +116,10 @@ impl SessionStore {
     pub fn load(&self, id: &str) -> Result<Session> {
         validate_id(id)?;
         let path = self.root.join(format!("{id}.json"));
+        let metadata = fs::metadata(&path).with_context(|| format!("inspect session {}", path.display()))?;
+        if metadata.len() > MAX_SESSION_BYTES {
+            anyhow::bail!("session exceeds the 10 MiB storage limit");
+        }
         let data = fs::read(&path).with_context(|| format!("read session {}", path.display()))?;
         let session: Session = serde_json::from_slice(&data).context("parse session file")?;
         if session.id != id {
@@ -127,6 +150,11 @@ impl SessionStore {
     }
 }
 
+fn unique_suffix() -> u128 {
+    SystemTime::now().duration_since(UNIX_EPOCH)
+        .map(|duration| duration.as_nanos()).unwrap_or_default()
+}
+
 fn validate_id(id: &str) -> Result<()> {
     if id.is_empty()
         || !id.chars().all(|value| value.is_ascii_alphanumeric() || value == '-' || value == '_')
@@ -151,6 +179,18 @@ mod tests {
         assert_eq!(store.load(&session.id).unwrap().messages[0].content, "hello");
         assert!(store.load("../secrets").is_err());
         assert_eq!(store.list().unwrap(), vec![session.id]);
+    }
+
+    #[test]
+    fn saving_replaces_a_session_without_losing_the_previous_file_on_validation_error() {
+        let directory = tempfile::tempdir().unwrap();
+        let store = SessionStore::new(directory.path().to_path_buf());
+        let mut session = store.create().unwrap();
+        session.messages.push(Message::user("first"));
+        store.save(&session).unwrap();
+        session.messages.push(Message::assistant("second"));
+        store.save(&session).unwrap();
+        assert_eq!(store.load(&session.id).unwrap().messages.len(), 2);
     }
 
     #[test]
