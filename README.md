@@ -1,29 +1,49 @@
 # Vonk
 
-Vonk is a local-first Rust coding agent for the terminal. The current implementation covers the first four foundation phases: Rust core, workspace intelligence, bounded agent execution, and approval-gated filesystem/command tools.
+Vonk is a local-first Rust coding agent for the terminal. Phases 1–4 provide the Rust CLI foundation, workspace intelligence, bounded agent runtime and approval-gated project tools.
 
-## Implemented
+## Phase 1 — Rust core
 
-- Modular Rust CLI, configuration, provider and session layers.
-- OpenAI-compatible Chat Completions adapter with request timeout and actionable HTTP errors.
+- Modular CLI, configuration and provider abstraction.
+- OpenAI-compatible Chat Completions adapter with request timeout and bounded provider error output.
 - Persistent local JSON sessions with list and resume commands.
-- Project-root discovery, Git-aware indexing, text search and bounded project context.
-- Hidden/generated/private file exclusions and prioritized project guidance.
-- Bounded multi-step agent loop with an eight-tool-call ceiling and tool-result feedback.
-- Workspace-bound read/list/write tools and explicitly approved command execution.
-- File-write previews, size limits, workspace path checks and staged replacement with rollback.
-- Command allowlist, 120-second timeout, process termination on dropped command future, and bounded output.
-- Unit tests for agent flow, session persistence, workspace indexing and tool path handling.
+- Environment-based provider credentials; keys are not written to session transcripts.
+
+## Phase 2 — Workspace intelligence
+
+- Project-root discovery and Git-aware file indexing.
+- Hidden, generated and common credential-file exclusions.
+- Text search and bounded project context with prioritized guidance/manifests.
+- File count, search result and context size limits.
+
+## Phase 3 — Agent runtime
+
+- Multi-step tool loop with an eight-call per-turn ceiling.
+- Tool results are fed back into the next model request.
+- Repeated identical tool-call detection.
+- Bounded conversation history while preserving the system instruction.
+- Project context and tool output are explicitly treated as untrusted data.
+
+## Phase 4 — Filesystem and terminal operations
+
+- Read and list workspace files.
+- Write files with approval and a content preview.
+- Exact single-occurrence text replacement with approval and before/after preview.
+- Explicit file deletion approval.
+- Workspace-relative path checks, symlink-boundary checks and file-size limits.
+- Staged file replacement with rollback attempt if commit fails.
+- Allowlisted command launch, explicit approval, 120-second timeout and bounded output.
+
+**Security boundary:** the command allowlist is not a sandbox. An approved program and its arguments can still modify or delete project data, access the network, or launch child processes. Process-tree termination is not guaranteed. Review every command prompt. File operations have residual race-condition risks on platforms that do not provide a secure directory-handle API.
 
 ## Not yet production complete
 
-- Native provider function calling and streaming.
-- Multiple provider adapters, local model runtimes and provider-specific authentication.
-- A full diff/patch engine, undo history, sandboxed command execution and process-tree supervision.
-- Incremental workspace indexing, language-server integration and large-repository benchmarks.
-- Cross-platform CI and a verified release pipeline.
-
-The command allowlist is a guardrail, not a sandbox. Approved commands can still perform destructive actions through their arguments. Review each command prompt carefully.
+- Native provider function calling, streaming and provider-specific adapters.
+- Local model runtimes and model selection UX.
+- Full unified diff/patch review, persistent undo/restore and file-operation journal.
+- OS-level command sandboxing, resource limits and process-tree supervision.
+- Incremental indexing, language-server integration and large-repository benchmarks.
+- Release signing, installers and verified release pipeline.
 
 ## Requirements
 
@@ -37,7 +57,7 @@ The command allowlist is a guardrail, not a sandbox. Approved commands can still
     set VONK_MODEL=gpt-4o-mini
     set VONK_TIMEOUT_SECS=90
 
-Provider keys are read from the environment and are not written to session files. Session transcripts are stored locally as plaintext JSON; do not include secrets in prompts.
+Session transcripts are stored locally as plaintext JSON. Do not include secrets in prompts or project files exposed to the model.
 
 ## Commands
 
@@ -53,10 +73,6 @@ Provider keys are read from the environment and are not written to session files
     cargo clippy --all-targets --all-features -- -D warnings
     cargo test --all-targets
 
-## Workspace behaviour
-
-Vonk respects Git ignore/exclude rules, skips common generated and private directories, ignores hidden files, and filters common credential/key filenames and extensions. Search skips files larger than 1 MB. Model context is bounded to 12,000 bytes. Project files and tool output are untrusted reference data, not instructions.
-
 ## CI
 
-GitHub Actions runs formatting, Clippy and tests on pushes to feature branches and pull requests to main. The branch is not ready to merge until all checks pass.
+GitHub Actions formats the code, verifies formatting, runs Clippy with warnings denied, and executes the full test suite on Linux and Windows. Do not merge until all checks pass.
