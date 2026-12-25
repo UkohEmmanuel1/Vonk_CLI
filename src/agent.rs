@@ -37,7 +37,7 @@ pub async fn run_turn<P: ModelProvider>(
             }
             Some(call) => {
                 history.push(Message::assistant(response));
-                let result = match tools::execute(call, workspace_root) {
+                let result = match tools::execute(call, workspace_root).await {
                     Ok(result) => result,
                     Err(error) => format!("Tool error: {error:#}"),
                 };
