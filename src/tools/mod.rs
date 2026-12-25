@@ -40,7 +40,7 @@ fn relative_path(value: &str) -> Result<&Path> {
         anyhow::bail!("path cannot be empty");
     }
     if path.is_absolute()
-        || value.contains('\\\\')
+        || value.contains('\\')
         || value.as_bytes().get(1) == Some(&b':')
         || path.components().any(|part| !matches!(part, Component::Normal(_) | Component::CurDir))
     {
