@@ -28,6 +28,10 @@ impl Message {
         Self { role: "assistant".into(), content: content.into() }
     }
 
+    pub fn tool(content: impl Into<String>) -> Self {
+        Self { role: "tool".into(), content: content.into() }
+    }
+
     fn validate(&self) -> Result<()> {
         if !matches!(self.role.as_str(), "system" | "user" | "assistant" | "tool") {
             anyhow::bail!("session contains an unsupported message role");
