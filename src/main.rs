@@ -1,11 +1,21 @@
-use anyhow::{anyhow, Context, Result};
+mod agent;
+mod config;
+mod providers;
+mod sessions;
+mod tools;
+mod workspace;
+
+use anyhow::{Context, Result};
 use clap::{Parser, Subcommand};
 use colored::Colorize;
-use serde::{Deserialize, Serialize};
-use std::{env, io::{self, Write}, path::PathBuf};
+use providers::openai_compatible::OpenAiCompatible;
+use sessions::{Session, SessionStore};
+use std::{io::{self, Write}, path::{Path, PathBuf}};
+
+const CONTEXT_BUDGET: usize = 12_000;
 
 #[derive(Parser)]
-#[command(name = "vonk", version, about = "An open, Rust-powered agentic coding environment")]
+#[command(name = "vonk", version, about = "A local-first Rust coding agent for your terminal")]
 struct Cli {
     #[command(subcommand)]
     command: Option<Commands>,
@@ -13,131 +23,141 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Commands {
-    /// Start an interactive AI session in the current project
+    /// Start an interactive agent session in the current project
     Chat,
-    /// Send a single prompt to the configured model
+    /// Give the agent one task, allowing approved tool operations
     Run { prompt: String },
-    /// Check the local Vonk CLI environment
+    /// Inspect local environment and provider configuration
     Doctor,
-    /// Print the detected workspace
-    Workspace,
+    /// Show detected project root and indexed files
+    Workspace { #[arg(default_value = ".")] path: PathBuf },
+    /// Search text in project files
+    Search { query: String, #[arg(short, long, default_value = ".")] path: PathBuf },
+    /// Build a bounded project-context preview
+    Context { #[arg(default_value = ".")] path: PathBuf },
+    /// List saved local sessions
+    Sessions,
+    /// Resume a saved agent session by ID
+    Resume { id: String },
 }
 
-#[derive(Serialize)]
-struct ChatRequest<'a> {
-    model: &'a str,
-    messages: Vec<Message<'a>>,
-}
-
-#[derive(Serialize, Deserialize, Clone)]
-struct Message<'a> {
-    role: &'a str,
-    content: &'a str,
-}
-
-#[derive(Deserialize)]
-struct ChatResponse {
-    choices: Vec<Choice>,
-}
-
-#[derive(Deserialize)]
-struct Choice {
-    message: ResponseMessage,
-}
-
-#[derive(Deserialize)]
-struct ResponseMessage {
-    content: String,
-}
-
-fn workspace() -> Result<PathBuf> {
-    let path = env::current_dir().context("cannot determine current directory")?;
-    Ok(path)
-}
-
-fn config() -> Result<(String, String, String)> {
-    let key = env::var("VONK_API_KEY").map_err(|_| anyhow!("VONK_API_KEY is not set"))?;
-    let base = env::var("VONK_BASE_URL")
-        .unwrap_or_else(|_| "https://api.openai.com/v1".to_string());
-    let model = env::var("VONK_MODEL").unwrap_or_else(|_| "gpt-4o-mini".to_string());
-    Ok((key, base.trim_end_matches('/').to_string(), model))
-}
-
-async fn ask(prompt: &str) -> Result<String> {
-    let (key, base, model) = config()?;
-    let client = reqwest::Client::new();
-    let body = ChatRequest {
-        model: &model,
-        messages: vec![Message { role: "user", content: prompt }],
-    };
-    let response = client
-        .post(format!("{base}/chat/completions"))
-        .bearer_auth(key)
-        .json(&body)
-        .send()
-        .await
-        .context("failed to contact model provider")?;
-
-    let status = response.status();
-    if !status.is_success() {
-        let detail = response.text().await.unwrap_or_default();
-        return Err(anyhow!("provider returned {status}: {detail}"));
+#[tokio::main]
+async fn main() -> Result<()> {
+    let cli = Cli::parse();
+    match cli.command.unwrap_or(Commands::Chat) {
+        Commands::Chat => chat().await,
+        Commands::Run { prompt } => run_once(&prompt).await,
+        Commands::Doctor => doctor(),
+        Commands::Workspace { path } => show_workspace(&path),
+        Commands::Search { query, path } => {
+            for line in workspace::search(&query, &path, 100)? { println!("{line}"); }
+            Ok(())
+        }
+        Commands::Context { path } => {
+            print!("{}", workspace::build_context(&path, CONTEXT_BUDGET)?);
+            Ok(())
+        }
+        Commands::Sessions => {
+            for id in SessionStore::default_store()?.list()? { println!("{id}"); }
+            Ok(())
+        }
+        Commands::Resume { id } => resume(&id).await,
     }
-
-    let data: ChatResponse = response.json().await.context("invalid chat completion response")?;
-    data.choices.into_iter().next()
-        .map(|choice| choice.message.content)
-        .ok_or_else(|| anyhow!("provider returned no response choices"))
 }
 
-fn print_workspace() -> Result<()> {
-    let path = workspace()?;
-    println!("{} {}", "Workspace:".bold(), path.display());
-    println!("{} {}", "Git repository:".bold(), if path.join(".git").exists() { "yes" } else { "not detected here" });
+fn provider() -> Result<OpenAiCompatible> {
+    OpenAiCompatible::new(config::Settings::load()?)
+}
+
+fn workspace_context() -> Result<(PathBuf, String)> {
+    let current = std::env::current_dir()?;
+    let workspace = workspace::discover(&current)?;
+    let context = workspace::build_context(&workspace.root, CONTEXT_BUDGET)?;
+    Ok((workspace.root, context))
+}
+
+async fn run_once(prompt: &str) -> Result<()> {
+    let store = SessionStore::default_store()?;
+    let mut session = store.create()?;
+    let model = provider()?;
+    let (root, context) = workspace_context()?;
+    let answer = agent::run_turn(&model, &mut session, prompt, &context, &root).await?;
+    println!("{}\n{answer}", "Vonk".bold().cyan());
+    store.save(&session)?;
+    println!("\nSession: {}", session.id.dimmed());
     Ok(())
 }
 
-fn doctor() -> Result<()> {
-    println!("{} {}", "Vonk CLI".bold().green(), env!("CARGO_PKG_VERSION"));
-    println!("{} {}", "Rust executable:".bold(), "running");
-    match config() {
-        Ok((_, base, model)) => {
-            println!("{} configured", "Provider:".bold());
-            println!("{} {base}", "Base URL:".bold());
-            println!("{} {model}", "Model:".bold());
-        }
-        Err(_) => println!("{} not configured (set VONK_API_KEY)", "Provider:".bold().yellow()),
-    }
-    print_workspace()
-}
-
-async fn chat() -> Result<()> {
-    println!("{} {}", "Vonk".bold().green(), "— terminal coding assistant".dimmed());
-    println!("Type /exit to quit. Provider: set VONK_API_KEY, VONK_BASE_URL and VONK_MODEL.");
+async fn chat_loop(mut session: Session, store: SessionStore) -> Result<()> {
+    let model = provider()?;
+    println!("{} {}", "Vonk".bold().cyan(), "— type /exit to leave".dimmed());
     loop {
-        print!("{} ", "you>".cyan().bold());
+        print!("{} ", ">".green());
         io::stdout().flush()?;
         let mut input = String::new();
         if io::stdin().read_line(&mut input)? == 0 { break; }
         let prompt = input.trim();
         if prompt.is_empty() { continue; }
         if prompt == "/exit" || prompt == "/quit" { break; }
-        match ask(prompt).await {
-            Ok(answer) => println!("{}\n{}", "vonk>".green().bold(), answer),
-            Err(error) => eprintln!("{} {error:#}", "error:".red().bold()),
+
+        let (root, context) = match workspace_context() {
+            Ok(value) => value,
+            Err(error) => {
+                eprintln!("{} {error:#}", "Workspace error:".red());
+                continue;
+            }
+        };
+
+        match agent::run_turn(&model, &mut session, prompt, &context, &root).await {
+            Ok(answer) => {
+                println!("\n{answer}\n");
+                store.save(&session)?;
+            }
+            Err(error) => eprintln!("{} {error:#}", "Error:".red()),
         }
     }
+    println!("Session saved: {}", session.id);
     Ok(())
 }
 
-#[tokio::main]
-async fn main() -> Result<()> {
-    let cli = Cli::parse();
-    match cli.command {
-        Some(Commands::Chat) | None => chat().await?,
-        Some(Commands::Run { prompt }) => println!("{}", ask(&prompt).await?),
-        Some(Commands::Doctor) => doctor()?,
-        Some(Commands::Workspace) => print_workspace()?,
+async fn chat() -> Result<()> {
+    let store = SessionStore::default_store()?;
+    let session = store.create()?;
+    chat_loop(session, store).await
+}
+
+async fn resume(id: &str) -> Result<()> {
+    let store = SessionStore::default_store()?;
+    let session = store.load(id)?;
+    println!("Resuming session {} ({} messages)", session.id, session.messages.len());
+    chat_loop(session, store).await
+}
+
+fn doctor() -> Result<()> {
+    println!("{} {}", "Vonk".bold().cyan(), env!("CARGO_PKG_VERSION"));
+    match config::Settings::load() {
+        Ok(settings) => println!(
+            "Provider configuration: valid ({})\nModel: {}\nTimeout: {}s (connection not tested)",
+            settings.base_url, settings.model, settings.timeout_secs
+        ),
+        Err(error) => println!("Provider configuration: {}", error.to_string().yellow()),
+    }
+    let current = std::env::current_dir()?;
+    let workspace = workspace::discover(&current)?;
+    println!("Workspace: {}\nIndexed files: {}", workspace.root.display(), workspace.files.len());
+    println!("Session storage: {}", config::Settings::data_dir()?.join("sessions").display());
+    Ok(())
+}
+
+fn show_workspace(path: &Path) -> Result<()> {
+    let workspace = workspace::discover(path)
+        .with_context(|| format!("inspect {}", path.display()))?;
+    println!("Root: {}\nFiles indexed: {}", workspace.root.display(), workspace.files.len());
+    for path in workspace.files.iter().take(100) {
+        println!("- {}", path.strip_prefix(&workspace.root).unwrap_or(path).display());
+    }
+    if workspace.files.len() > 100 {
+        println!("… and {} more", workspace.files.len() - 100);
     }
     Ok(())
 }
