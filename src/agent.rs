@@ -22,8 +22,10 @@ pub async fn run_turn<P: ModelProvider>(
     project_context: &str,
     workspace_root: &Path,
 ) -> Result<String> {
-    let mut history = session.messages.clone();
-    history.push(system_message(project_context));
+    // System instructions must precede conversation history for providers
+    // that enforce message ordering.
+    let mut history = vec![system_message(project_context)];
+    history.extend(session.messages.iter().cloned());
     let mut next_prompt = prompt.to_owned();
 
     for _ in 0..MAX_TOOL_ROUNDS {
