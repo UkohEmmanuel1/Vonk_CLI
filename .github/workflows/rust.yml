@@ -6,7 +6,11 @@ on:
     branches: [main]
 jobs:
   rust:
-    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
@@ -15,6 +19,8 @@ jobs:
       - uses: Swatinem/rust-cache@v2
       - name: Format Rust sources
         run: cargo fmt --all
+      - name: Verify formatting
+        run: cargo fmt --all -- --check
       - name: Run Clippy
         run: cargo clippy --all-targets --all-features -- -D warnings
       - name: Run tests
