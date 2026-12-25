@@ -8,7 +8,7 @@ mod workspace;
 use anyhow::{Context, Result};
 use clap::{Parser, Subcommand};
 use colored::Colorize;
-use providers::{openai_compatible::OpenAiCompatible, ModelProvider};
+use providers::openai_compatible::OpenAiCompatible;
 use sessions::{Session, SessionStore};
 use std::{io::{self, Write}, path::{Path, PathBuf}};
 
@@ -100,8 +100,7 @@ async fn chat_loop(mut session: Session, store: SessionStore) -> Result<()> {
         if prompt.is_empty() { continue; }
         if prompt == "/exit" || prompt == "/quit" { break; }
 
-        let result = (|| -> Result<(PathBuf, String)> { workspace_context() })();
-        let (root, context) = match result {
+        let (root, context) = match workspace_context() {
             Ok(value) => value,
             Err(error) => {
                 eprintln!("{} {error:#}", "Workspace error:".red());
